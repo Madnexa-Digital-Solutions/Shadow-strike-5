@@ -1,0 +1,6 @@
+{
+  "name": "SHADOW STRIKE",
+  "description": "3D AI motion-controlled ninja fighting game set in a moonlit Japanese temple courtyard using Three.js and MediaPipe.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
