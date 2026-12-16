@@ -9,6 +9,7 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
+import { WARRIORS_BY_ID } from '../game/characters';
 import { DIFFICULTY_PROFILES, HudSnapshot, ROUNDS_TO_WIN } from '../game/types';
 import { WebcamStatus } from '../game/WebcamManager';
 import { DiagnosticsPanel } from './DiagnosticsPanel';
@@ -39,6 +40,10 @@ export function CombatHUD({
   const [showBottomBar, setShowBottomBar] = useState(true);
   const pipCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
+  const playerWarrior = WARRIORS_BY_ID[hud.playerWarriorId];
+  const aiWarrior = WARRIORS_BY_ID[hud.aiWarriorId];
+  const playerDisplayName = hud.playerName || playerWarrior.name;
+
   useEffect(() => {
     if (hud.controlMode === 'webcam' && showBottomBar) {
       onAttachPipCanvas(pipCanvasRef.current);
@@ -53,6 +58,8 @@ export function CombatHUD({
   const showCamDisconnectNotice =
     hud.controlMode === 'webcam' &&
     (webcamStatus === 'disconnected' || webcamStatus === 'reconnecting');
+  const showMatchupCard =
+    hud.phase === 'round_intro' && hud.roundNumber === 1 && hud.bannerText !== 'FIGHT!';
 
   return (
     <div className="pointer-events-none fixed inset-0 z-20 flex flex-col justify-between">
@@ -76,13 +83,15 @@ export function CombatHUD({
           {/* Player Health Block (Left) */}
           <div className="flex flex-1 flex-col gap-1.5">
             <div className="flex items-baseline justify-between gap-2">
-              <div className="flex items-center gap-2.5">
-                <span className="font-display text-sm font-bold tracking-[0.14em] text-slate-50 md:text-base">
-                  SHADOW SHINOBI
+              <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5 min-w-0">
+                <span className="font-display truncate text-sm font-bold tracking-[0.12em] text-slate-50 md:text-base">
+                  {playerDisplayName}
                 </span>
-                <span className="text-xs text-slate-400">You</span>
+                <span className="text-xs font-medium text-amber-300/90">
+                  {playerWarrior.name}
+                </span>
               </div>
-              <span className="font-mono-tabular text-xs font-semibold text-slate-200">
+              <span className="font-mono-tabular shrink-0 text-xs font-semibold text-slate-200">
                 {Math.ceil(hud.playerHp)} / 100
               </span>
             </div>
@@ -98,7 +107,6 @@ export function CombatHUD({
                 className="absolute inset-y-0 left-0 bg-gradient-to-r from-red-800 via-red-600 to-rose-500 transition-[width] duration-100"
                 style={{ width: `${Math.max(0, hud.playerHp)}%` }}
               />
-              {/* Subtle top specular rim */}
               <div className="pointer-events-none absolute inset-x-0 top-0 h-px bg-white/25" />
             </div>
 
@@ -180,15 +188,15 @@ export function CombatHUD({
           {/* AI Opponent Health Block (Right) */}
           <div className="flex flex-1 flex-col gap-1.5">
             <div className="flex items-baseline justify-between gap-2">
-              <span className="font-mono-tabular text-xs font-semibold text-slate-200">
+              <span className="font-mono-tabular shrink-0 text-xs font-semibold text-slate-200">
                 {Math.ceil(hud.aiHp)} / 100
               </span>
-              <div className="flex items-center gap-2.5">
+              <div className="flex flex-wrap items-baseline justify-end gap-x-2.5 gap-y-0.5 min-w-0">
                 <span className="text-xs text-slate-400">
                   {DIFFICULTY_PROFILES[hud.difficulty].label} AI
                 </span>
-                <span className="font-display text-sm font-bold tracking-[0.14em] text-slate-50 md:text-base">
-                  CRIMSON RONIN
+                <span className="font-display truncate text-sm font-bold tracking-[0.12em] text-slate-50 md:text-base">
+                  {aiWarrior.name}
                 </span>
               </div>
             </div>
@@ -255,19 +263,57 @@ export function CombatHUD({
         )}
       </div>
 
-      {/* Center Callouts & Round Intro / KO Banner */}
+      {/* Center Callouts, Pre-Fight Matchup Intro & Round / KO Banners */}
       <div className="pointer-events-none flex flex-col items-center justify-center px-4">
-        {hud.bannerText && (
-          <div className="text-center">
-            <div className="font-display text-5xl font-extrabold tracking-[0.18em] text-slate-50 drop-shadow-[0_6px_28px_rgba(0,0,0,0.92)] md:text-6xl">
-              {hud.bannerText}
+        {showMatchupCard ? (
+          <div className="rounded-2xl border border-amber-300/25 bg-[#0b1020]/92 px-8 py-6 text-center shadow-2xl">
+            <div className="flex items-center justify-center gap-3 text-[11px] font-semibold tracking-[0.28em] text-amber-400">
+              <span className="h-px w-8 bg-amber-400/45" aria-hidden="true" />
+              <span>SHADOW STRIKE · ROUND 1</span>
+              <span className="h-px w-8 bg-amber-400/45" aria-hidden="true" />
             </div>
-            {hud.bannerSubtext && (
-              <div className="mt-2 text-sm font-medium tracking-[0.2em] text-amber-300 drop-shadow-[0_2px_10px_rgba(0,0,0,0.9)]">
-                {hud.bannerSubtext}
+
+            <div className="mt-4 flex flex-col items-center justify-center gap-3 sm:flex-row sm:gap-7">
+              <div className="text-center sm:text-right">
+                <div className="font-display text-2xl font-extrabold tracking-[0.12em] text-slate-50 md:text-3xl">
+                  {playerDisplayName}
+                </div>
+                <div className="text-xs font-medium tracking-[0.16em] text-amber-300">
+                  {playerWarrior.name}
+                </div>
               </div>
-            )}
+
+              <div className="font-display text-xl font-black tracking-[0.2em] text-red-500 md:text-2xl">
+                VS
+              </div>
+
+              <div className="text-center sm:text-left">
+                <div className="font-display text-2xl font-extrabold tracking-[0.12em] text-slate-50 md:text-3xl">
+                  {aiWarrior.name}
+                </div>
+                <div className="text-xs font-medium tracking-[0.16em] text-slate-400">
+                  {DIFFICULTY_PROFILES[hud.difficulty].label.toUpperCase()} AI
+                </div>
+              </div>
+            </div>
+
+            <div className="mt-3 text-xs tracking-[0.22em] text-slate-300">
+              PREPARE YOUR STANCE
+            </div>
           </div>
+        ) : (
+          hud.bannerText && (
+            <div className="text-center">
+              <div className="font-display text-5xl font-extrabold tracking-[0.18em] text-slate-50 drop-shadow-[0_6px_28px_rgba(0,0,0,0.92)] md:text-6xl">
+                {hud.bannerText}
+              </div>
+              {hud.bannerSubtext && (
+                <div className="mt-2 text-sm font-medium tracking-[0.2em] text-amber-300 drop-shadow-[0_2px_10px_rgba(0,0,0,0.9)]">
+                  {hud.bannerSubtext}
+                </div>
+              )}
+            </div>
+          )
         )}
 
         {!hud.bannerText && hud.lastCallout && (

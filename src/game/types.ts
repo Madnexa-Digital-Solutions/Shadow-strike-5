@@ -1,11 +1,16 @@
 export type GamePhase =
   | 'menu'
-  | 'camera_setup'
+  | 'identity'
+  | 'control_select'
+  | 'character_select'
+  | 'training'
   | 'round_intro'
   | 'fighting'
   | 'paused'
   | 'round_end'
   | 'match_end';
+
+export type WarriorId = 'shadow_ninja' | 'ronin' | 'storm_ninja' | 'iron_samurai';
 
 export type Difficulty = 'initiate' | 'shinobi' | 'master';
 
@@ -36,6 +41,15 @@ export type GestureLabel =
   | 'Step Left'
   | 'Step Right'
   | 'Combo Finisher';
+
+export type TrainingControlKey =
+  | 'move_left'
+  | 'move_right'
+  | 'left_strike'
+  | 'right_strike'
+  | 'kick'
+  | 'block'
+  | 'dodge';
 
 export interface AttackSpec {
   id: 'left_strike' | 'right_strike' | 'kick' | 'finisher';
@@ -190,6 +204,13 @@ export interface CombatCallout {
   side: 'player' | 'ai' | 'center';
 }
 
+export interface TrainingFeedback {
+  id: number;
+  text: string;
+  subtext: string;
+  tone: 'amber' | 'crimson' | 'sky' | 'emerald';
+}
+
 export interface MatchStats {
   strikesLanded: number;
   finishersLanded: number;
@@ -197,6 +218,7 @@ export interface MatchStats {
   dodgesPerformed: number;
   maxCombo: number;
   damageDealt: number;
+  matchDurationSec: number;
 }
 
 export interface TrackingDiagnostics {
@@ -214,12 +236,15 @@ export interface TrackingDiagnostics {
   adaptivePoseIntervalMs: number;
 }
 
-export type SettingsTab = 'graphics' | 'gameplay' | 'audio' | 'controls';
+export type SettingsTab = 'profile' | 'graphics' | 'gameplay' | 'audio' | 'controls';
 
 export interface HudSnapshot {
   phase: GamePhase;
   difficulty: Difficulty;
   controlMode: ControlMode;
+  playerName: string;
+  playerWarriorId: WarriorId;
+  aiWarriorId: WarriorId;
   roundNumber: number;
   roundTimer: number;
   playerHp: number;
@@ -234,7 +259,11 @@ export interface HudSnapshot {
   bannerText: string;
   bannerSubtext: string;
   matchWinner: FighterId | null;
+  victoryMessageIndex: number;
   lastCallout: CombatCallout | null;
+  trainingFeedback: TrainingFeedback | null;
+  trainingTestedMoves: TrainingControlKey[];
+  activeTrainingKeys: TrainingControlKey[];
   playerHitFlash: number;
   stats: MatchStats;
   cameraActive: boolean;

@@ -6,6 +6,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createInitialStats } from './game/CombatSystem';
 import { CameraUiState, GameEngine } from './game/GameEngine';
+import { createDefaultProfile, PlayerProfile } from './game/profile';
 import {
   AllSettings,
   createDefaultSettings,
@@ -19,12 +20,16 @@ import {
   ROUND_DURATION_SECONDS,
   SettingsTab,
   TrackingDiagnostics,
+  WarriorId,
 } from './game/types';
-import { CameraSetupModal } from './ui/CameraSetupModal';
+import { CharacterSelectScreen } from './ui/CharacterSelectScreen';
 import { CombatHUD } from './ui/CombatHUD';
+import { ControlSelectScreen } from './ui/ControlSelectScreen';
 import { MainMenu } from './ui/MainMenu';
 import { MatchResultModal, PauseModal } from './ui/Overlays';
+import { PlayerIdentityScreen } from './ui/PlayerIdentityScreen';
 import { SettingsModal } from './ui/SettingsModal';
+import { TrainingArenaHUD } from './ui/TrainingArenaHUD';
 
 const INITIAL_DIAGNOSTICS: TrackingDiagnostics = {
   webcamFps: 0,
@@ -45,6 +50,9 @@ const INITIAL_HUD: HudSnapshot = {
   phase: 'menu',
   difficulty: 'shinobi',
   controlMode: 'keyboard',
+  playerName: '',
+  playerWarriorId: 'shadow_ninja',
+  aiWarriorId: 'ronin',
   roundNumber: 1,
   roundTimer: ROUND_DURATION_SECONDS,
   playerHp: 100,
@@ -59,7 +67,11 @@ const INITIAL_HUD: HudSnapshot = {
   bannerText: '',
   bannerSubtext: '',
   matchWinner: null,
+  victoryMessageIndex: 0,
   lastCallout: null,
+  trainingFeedback: null,
+  trainingTestedMoves: [],
+  activeTrainingKeys: [],
   playerHitFlash: 0,
   stats: createInitialStats(),
   cameraActive: false,
@@ -93,11 +105,13 @@ export default function App() {
 
   const [hud, setHud] = useState<HudSnapshot>(INITIAL_HUD);
   const [cameraUi, setCameraUi] = useState<CameraUiState>(INITIAL_CAMERA_UI);
+  const [profile, setProfile] = useState<PlayerProfile>(() => createDefaultProfile());
   const [settings, setSettings] = useState<AllSettings>(() =>
     createDefaultSettings(INITIAL_GPU_PROFILE)
   );
   const [gpuProfile, setGpuProfile] = useState<DetectedGpuProfile>(INITIAL_GPU_PROFILE);
   const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(null);
+  const [editingNameOnly, setEditingNameOnly] = useState(false);
 
   // Mount Three.js GameEngine exactly once inside dedicated isolated ref container
   useEffect(() => {
@@ -111,7 +125,8 @@ export default function App() {
       (nextSettings, detectedGpu) => {
         setSettings(nextSettings);
         setGpuProfile(detectedGpu);
-      }
+      },
+      (nextProfile) => setProfile(nextProfile)
     );
     engineRef.current = engine;
 
@@ -125,9 +140,73 @@ export default function App() {
     engineRef.current?.setDifficulty(d);
   }, []);
 
-  const handleOpenCameraSetup = useCallback(() => {
+  const handleStartGame = useCallback(() => {
     setSettingsTab(null);
-    engineRef.current?.openCameraSetup();
+    setEditingNameOnly(false);
+    engineRef.current?.beginStartFlow();
+  }, []);
+
+  const handleEditNameFromMenu = useCallback(() => {
+    setSettingsTab(null);
+    setEditingNameOnly(true);
+    engineRef.current?.openIdentityScreen();
+  }, []);
+
+  const handleSubmitIdentity = useCallback((name: string, advanceToControlSelect: boolean) => {
+    const ok = engineRef.current?.submitPlayerName(name, advanceToControlSelect);
+    if (ok && !advanceToControlSelect) {
+      setEditingNameOnly(false);
+      engineRef.current?.returnToMenu();
+    }
+  }, []);
+
+  const handleUpdatePlayerNameInSettings = useCallback((name: string): boolean => {
+    return engineRef.current?.submitPlayerName(name, false) ?? false;
+  }, []);
+
+  const handleResetProfile = useCallback(() => {
+    setEditingNameOnly(false);
+    engineRef.current?.resetPlayerProfile();
+  }, []);
+
+  const handleSelectControlMode = useCallback((mode: ControlMode) => {
+    engineRef.current?.selectControlMethod(mode);
+  }, []);
+
+  const handleOpenControlSelect = useCallback(() => {
+    setSettingsTab(null);
+    engineRef.current?.openControlSelect();
+  }, []);
+
+  const handleOpenCharacterSelect = useCallback(() => {
+    setSettingsTab(null);
+    engineRef.current?.openCharacterSelect();
+  }, []);
+
+  const handleSelectWarrior = useCallback((id: WarriorId) => {
+    engineRef.current?.setPlayerWarrior(id);
+  }, []);
+
+  const handleRotatePreview = useCallback((deltaYaw: number) => {
+    engineRef.current?.rotateCharacterPreview(deltaYaw);
+  }, []);
+
+  const handleResetPreview = useCallback(() => {
+    engineRef.current?.resetCharacterPreview();
+  }, []);
+
+  const handleOpenTrainingArena = useCallback(() => {
+    setSettingsTab(null);
+    engineRef.current?.openTrainingArena();
+  }, []);
+
+  const handleResetTrainingPosition = useCallback(() => {
+    engineRef.current?.resetTrainingPosition();
+  }, []);
+
+  const handleStartFightFromTraining = useCallback(() => {
+    setSettingsTab(null);
+    engineRef.current?.startFightFromTraining();
   }, []);
 
   const handleAttachCanvas = useCallback((canvas: HTMLCanvasElement | null) => {
@@ -140,11 +219,6 @@ export default function App() {
 
   const handleRecalibrate = useCallback(() => {
     engineRef.current?.recalibratePose();
-  }, []);
-
-  const handleStartMatch = useCallback((mode: ControlMode) => {
-    setSettingsTab(null);
-    engineRef.current?.startMatch(mode);
   }, []);
 
   const handleRestartMatch = useCallback(() => {
@@ -163,6 +237,7 @@ export default function App() {
 
   const handleReturnToMenu = useCallback(() => {
     setSettingsTab(null);
+    setEditingNameOnly(false);
     engineRef.current?.returnToMenu();
   }, []);
 
@@ -201,18 +276,6 @@ export default function App() {
     });
   }, []);
 
-  const handleToggleDiagnostics = useCallback(() => {
-    const current = engineRef.current?.getSettingsSnapshot();
-    if (!current) return;
-    engineRef.current?.updateSettings({
-      ...current,
-      gameplay: {
-        ...current.gameplay,
-        showDiagnostics: !current.gameplay.showDiagnostics,
-      },
-    });
-  }, []);
-
   const inCombatView =
     hud.phase === 'round_intro' ||
     hud.phase === 'fighting' ||
@@ -222,7 +285,7 @@ export default function App() {
 
   return (
     <div className="relative h-screen w-screen overflow-hidden bg-[#0b1020]">
-      {/* Dedicated WebGL Mount Container */}
+      {/* Dedicated Single WebGL Mount Container */}
       <div ref={canvasMountRef} className="fixed inset-0 z-0 h-full w-full" />
 
       {/* Graceful WebGL Context Loss Fallback */}
@@ -240,32 +303,77 @@ export default function App() {
       {/* Main Menu */}
       {hud.phase === 'menu' && (
         <MainMenu
+          profile={profile}
           difficulty={hud.difficulty}
           muted={hud.muted}
           totalWins={hud.totalWins}
           winStreak={hud.winStreak}
           onSelectDifficulty={handleSelectDifficulty}
-          onStartGame={handleOpenCameraSetup}
+          onStartGame={handleStartGame}
+          onEditName={handleEditNameFromMenu}
           onOpenSettings={handleOpenSettings}
           onToggleMute={handleToggleMute}
         />
       )}
 
-      {/* Camera Permission & Calibration Screen */}
-      {hud.phase === 'camera_setup' && (
-        <CameraSetupModal
+      {/* Player Identity Screen */}
+      {hud.phase === 'identity' && (
+        <PlayerIdentityScreen
+          initialName={profile.gamingName}
+          isReturningEdit={editingNameOnly}
+          onSubmit={handleSubmitIdentity}
+          onBack={handleReturnToMenu}
+        />
+      )}
+
+      {/* Control Method Selection Screen */}
+      {hud.phase === 'control_select' && (
+        <ControlSelectScreen
+          playerName={profile.gamingName}
+          selectedMode={hud.controlMode}
           cameraUi={cameraUi}
           diagnostics={hud.diagnostics}
           mirrorPreview={settings.gameplay.mirrorPreview}
-          showDiagnostics={settings.gameplay.showDiagnostics}
-          onAttachCanvas={handleAttachCanvas}
+          onSelectMode={handleSelectControlMode}
           onEnableCamera={handleEnableCamera}
+          onAttachCanvas={handleAttachCanvas}
           onRecalibrate={handleRecalibrate}
           onToggleMirror={handleToggleMirror}
-          onToggleDiagnostics={handleToggleDiagnostics}
-          onOpenSettings={handleOpenSettings}
-          onStartMatch={handleStartMatch}
+          onContinue={handleOpenCharacterSelect}
           onBack={handleReturnToMenu}
+        />
+      )}
+
+      {/* 3D Character Selection Showcase */}
+      {hud.phase === 'character_select' && (
+        <CharacterSelectScreen
+          playerName={profile.gamingName}
+          controlMode={hud.controlMode}
+          selectedWarriorId={hud.playerWarriorId}
+          onSelectWarrior={handleSelectWarrior}
+          onRotatePreview={handleRotatePreview}
+          onResetPreview={handleResetPreview}
+          onContinueToTraining={handleOpenTrainingArena}
+          onBack={handleOpenControlSelect}
+        />
+      )}
+
+      {/* Training / Preview Arena */}
+      {hud.phase === 'training' && (
+        <TrainingArenaHUD
+          hud={hud}
+          cameraUi={cameraUi}
+          mirrorPreview={settings.gameplay.mirrorPreview}
+          onAttachCanvas={handleAttachCanvas}
+          onEnableCamera={handleEnableCamera}
+          onSwitchToKeyboard={() => handleSelectControlMode('keyboard')}
+          onRecalibrate={handleRecalibrate}
+          onToggleMirror={handleToggleMirror}
+          onResetPosition={handleResetTrainingPosition}
+          onChangeCharacter={handleOpenCharacterSelect}
+          onChangeControl={handleOpenControlSelect}
+          onStartFight={handleStartFightFromTraining}
+          onReturnToMenu={handleReturnToMenu}
         />
       )}
 
@@ -294,23 +402,28 @@ export default function App() {
         />
       )}
 
-      {/* Victory / Defeat Screen */}
+      {/* Personalized Victory / Defeat Screen */}
       {hud.phase === 'match_end' && (
         <MatchResultModal
           hud={hud}
           onRematch={handleRestartMatch}
+          onChangeWarrior={handleOpenCharacterSelect}
+          onReturnToTraining={handleOpenTrainingArena}
           onMainMenu={handleReturnToMenu}
         />
       )}
 
-      {/* Unified Settings Hub (Graphics, Gameplay & Camera, Audio, Controls) */}
+      {/* Unified Settings Hub (Profile, Graphics, Gameplay & Camera, Audio, Controls) */}
       {settingsTab !== null && (
         <SettingsModal
           activeTab={settingsTab}
+          profile={profile}
           settings={settings}
           gpuProfile={gpuProfile}
           cameraActive={hud.cameraActive}
           onChangeTab={setSettingsTab}
+          onUpdatePlayerName={handleUpdatePlayerNameInSettings}
+          onResetProfile={handleResetProfile}
           onUpdateSettings={handleUpdateSettings}
           onApplyPreset={handleApplyPreset}
           onResetDefaults={handleResetDefaults}

@@ -9,11 +9,20 @@ import { AIOpponent } from './AIOpponent';
 import { ArenaScene } from './ArenaScene';
 import { AudioManager } from './AudioManager';
 import { CharacterController } from './CharacterController';
+import { pickAiOpponentWarrior, WARRIORS_BY_ID } from './characters';
 import { CombatSystem, createInitialFighterState, createInitialStats } from './CombatSystem';
 import { CombatVFX } from './CombatVFX';
 import { MovementRecognizer } from './MovementRecognizer';
 import { NinjaCharacter } from './NinjaCharacter';
 import { PoseDetector, VisionDetectionFrame } from './PoseDetector';
+import {
+  clearPlayerProfile,
+  loadPlayerProfile,
+  PlayerProfile,
+  savePlayerProfile,
+  validateGamingName,
+  VICTORY_HEADLINES,
+} from './profile';
 import {
   AllSettings,
   createDefaultSettings,
@@ -23,7 +32,12 @@ import {
   loadPersistedSettings,
   savePersistedSettings,
 } from './settings';
+import { TrainingDummy } from './TrainingDummy';
 import {
+  ARENA_MAX_X,
+  ARENA_MIN_X,
+  ATTACK_SPECS,
+  AttackSpec,
   CombatCallout,
   ControlMode,
   Difficulty,
@@ -36,6 +50,9 @@ import {
   ROUND_DURATION_SECONDS,
   ROUNDS_TO_WIN,
   TrackingDiagnostics,
+  TrainingControlKey,
+  TrainingFeedback,
+  WarriorId,
 } from './types';
 import { WebcamManager, WebcamStatus } from './WebcamManager';
 
@@ -53,6 +70,9 @@ const _camTargetPos = new THREE.Vector3();
 const _camTargetLook = new THREE.Vector3();
 const _camCurrentLook = new THREE.Vector3(0, 1.38, 0);
 
+const TRAINING_PLAYER_START_X = -1.65;
+const TRAINING_DUMMY_X = 1.65;
+
 export class GameEngine {
   private container: HTMLElement;
   private renderer: THREE.WebGLRenderer;
@@ -67,6 +87,7 @@ export class GameEngine {
   private arena: ArenaScene;
   private playerRig: NinjaCharacter;
   private aiRig: NinjaCharacter;
+  private trainingDummy: TrainingDummy;
   private vfx: CombatVFX;
   private audio: AudioManager;
   private controller: CharacterController;
@@ -78,6 +99,9 @@ export class GameEngine {
   private recognizer: MovementRecognizer;
 
   private settings: AllSettings;
+  private profile: PlayerProfile;
+  private aiWarriorId: WarriorId;
+
   private previewCanvas: HTMLCanvasElement | null = null;
   private phase: GamePhase = 'menu';
   private difficulty: Difficulty = 'shinobi';
@@ -92,10 +116,25 @@ export class GameEngine {
   private aiState: FighterRuntimeState = createInitialFighterState('ai');
   private stats: MatchStats = createInitialStats();
   private matchWinner: FighterId | null = null;
+  private victoryMessageIndex = 0;
+  private victorySparkCooldown = 0;
+
   private bannerText = '';
   private bannerSubtext = '';
   private lastCallout: CombatCallout | null = null;
   private activeGesture: GestureLabel = 'Neutral';
+
+  // Character selection 3D turntable state
+  private previewYaw = 0.25;
+  private previewAutoRotate = true;
+
+  // Training arena state
+  private trainingFeedbackId = 1;
+  private trainingFeedback: TrainingFeedback | null = null;
+  private trainingFeedbackTimer = 0;
+  private trainingTestedMoves = new Set<TrainingControlKey>();
+  private lastTrainingBlockActive = false;
+  private lastTrainingMoveDir = 0;
 
   private hitstopTimer = 0;
   private shakeIntensity = 0;
@@ -117,21 +156,27 @@ export class GameEngine {
   private onHudUpdate: (snapshot: HudSnapshot) => void;
   private onCameraUiUpdate: (state: CameraUiState) => void;
   private onSettingsUpdate: (settings: AllSettings, gpu: DetectedGpuProfile) => void;
+  private onProfileUpdate: (profile: PlayerProfile) => void;
 
   constructor(
     container: HTMLElement,
     onHudUpdate: (snapshot: HudSnapshot) => void,
     onCameraUiUpdate: (state: CameraUiState) => void,
-    onSettingsUpdate: (settings: AllSettings, gpu: DetectedGpuProfile) => void
+    onSettingsUpdate: (settings: AllSettings, gpu: DetectedGpuProfile) => void,
+    onProfileUpdate: (profile: PlayerProfile) => void
   ) {
     this.container = container;
     this.onHudUpdate = onHudUpdate;
     this.onCameraUiUpdate = onCameraUiUpdate;
     this.onSettingsUpdate = onSettingsUpdate;
+    this.onProfileUpdate = onProfileUpdate;
 
     this.gpuProfile = detectGpuProfile();
     this.isSoftwareGl = this.gpuProfile.isSoftwareGl;
     this.settings = loadPersistedSettings(this.gpuProfile);
+    this.profile = loadPlayerProfile();
+    this.controlMode = this.profile.preferredControlMode ?? 'keyboard';
+    this.aiWarriorId = pickAiOpponentWarrior(this.profile.selectedCharacter);
     this.loadPersistence();
 
     const width = container.clientWidth || window.innerWidth;
@@ -160,10 +205,17 @@ export class GameEngine {
     this.camera.lookAt(0, 1.38, 0);
 
     this.arena = new ArenaScene(this.renderer, this.isSoftwareGl);
-    this.playerRig = new NinjaCharacter('player', this.arena.textures);
-    this.aiRig = new NinjaCharacter('ai', this.arena.textures);
+    this.playerRig = new NinjaCharacter(
+      'player',
+      this.profile.selectedCharacter,
+      this.arena.textures
+    );
+    this.aiRig = new NinjaCharacter('ai', this.aiWarriorId, this.arena.textures);
+    this.trainingDummy = new TrainingDummy(this.arena.textures, TRAINING_DUMMY_X);
+
     this.arena.scene.add(this.playerRig.root);
     this.arena.scene.add(this.aiRig.root);
+    this.arena.scene.add(this.trainingDummy.root);
 
     this.vfx = new CombatVFX(this.arena.scene);
     this.audio = new AudioManager();
@@ -178,8 +230,8 @@ export class GameEngine {
         this.pushCameraUi();
         this.pushHud(true);
       },
-      (_nowMs, mediaTime) => {
-        this.handleIncomingWebcamFrame(mediaTime);
+      (_nowMs, frameToken) => {
+        this.handleIncomingWebcamFrame(frameToken);
       }
     );
 
@@ -187,8 +239,8 @@ export class GameEngine {
       this.setupPostProcessing(width, height);
     }
 
-    // Apply loaded Graphics, Gameplay, and Audio settings cleanly
     this.applySettingsInternal(this.settings, false);
+    this.syncSceneActorsForPhase();
 
     if (!this.isSoftwareGl) {
       this.renderer.compile(this.arena.scene, this.camera);
@@ -197,6 +249,7 @@ export class GameEngine {
     window.addEventListener('resize', this.handleResize);
 
     this.onSettingsUpdate(this.getSettingsSnapshot(), this.gpuProfile);
+    this.onProfileUpdate(this.getProfileSnapshot());
     this.pushHud(true);
     this.pushCameraUi();
     this.lastFrameMs = performance.now();
@@ -209,7 +262,6 @@ export class GameEngine {
     const renderPass = new RenderPass(this.arena.scene, this.camera);
     composer.addPass(renderPass);
 
-    // Half-res UnrealBloomPass calibrated strictly for bright lantern embers, slash arcs, and sparks
     const bloomPass = new UnrealBloomPass(
       new THREE.Vector2(Math.max(1, Math.floor(width / 2)), Math.max(1, Math.floor(height / 2))),
       0.38,
@@ -236,6 +288,10 @@ export class GameEngine {
 
   public getGpuProfile(): DetectedGpuProfile {
     return this.gpuProfile;
+  }
+
+  public getProfileSnapshot(): PlayerProfile {
+    return { ...this.profile };
   }
 
   public getSettingsSnapshot(): AllSettings {
@@ -279,7 +335,6 @@ export class GameEngine {
       savePersistedSettings(this.settings);
     }
 
-    // 1. Graphics settings applied live without recreating renderer or losing match state
     const g = this.settings.graphics;
     const baseDpr = this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2);
     const effectivePr = Math.max(0.5, baseDpr * g.resolutionScale);
@@ -321,10 +376,7 @@ export class GameEngine {
       );
     }
 
-    // 2. Gameplay & Camera settings applied live
     this.recognizer.applySettings(this.settings.gameplay);
-
-    // 3. Audio settings applied live
     this.audio.applySettings(this.settings.audio);
 
     this.onSettingsUpdate(this.getSettingsSnapshot(), this.gpuProfile);
@@ -359,6 +411,224 @@ export class GameEngine {
     }
   }
 
+  // ==================== PLAYER JOURNEY & PROFILE ACTIONS ====================
+
+  /**
+   * Entry point for START GAME on Main Menu:
+   * First-time players go to Player Identity; returning players with a saved name go straight to Control Selection.
+   */
+  public beginStartFlow(): void {
+    this.audio.unlock();
+    if (!this.profile.gamingName) {
+      this.transitionToPhase('identity');
+    } else {
+      this.transitionToPhase('control_select');
+    }
+  }
+
+  public openIdentityScreen(): void {
+    this.audio.unlock();
+    this.transitionToPhase('identity');
+  }
+
+  public submitPlayerName(rawName: string, advanceToControlSelect: boolean): boolean {
+    const check = validateGamingName(rawName);
+    if (!check.valid) return false;
+    this.profile = {
+      ...this.profile,
+      gamingName: check.sanitized,
+    };
+    savePlayerProfile(this.profile);
+    this.onProfileUpdate(this.getProfileSnapshot());
+    if (advanceToControlSelect) {
+      this.transitionToPhase('control_select');
+    } else {
+      this.pushHud(true);
+    }
+    return true;
+  }
+
+  public resetPlayerProfile(): void {
+    this.poseDetector.cancelPending();
+    this.webcam.stop();
+    this.profile = clearPlayerProfile();
+    this.totalWins = 0;
+    this.winStreak = 0;
+    this.controlMode = 'keyboard';
+    this.rebuildFighterRigs(this.profile.selectedCharacter);
+    this.onProfileUpdate(this.getProfileSnapshot());
+    this.transitionToPhase('menu');
+  }
+
+  public openControlSelect(): void {
+    this.audio.unlock();
+    this.transitionToPhase('control_select');
+  }
+
+  public selectControlMethod(mode: ControlMode): void {
+    this.audio.unlock();
+    this.controlMode = mode;
+    this.profile = {
+      ...this.profile,
+      preferredControlMode: mode,
+    };
+    savePlayerProfile(this.profile);
+    this.onProfileUpdate(this.getProfileSnapshot());
+
+    if (mode === 'keyboard') {
+      this.poseDetector.cancelPending();
+      this.webcam.stop();
+      this.controller.clearMotion();
+    }
+    this.pushCameraUi();
+    this.pushHud(true);
+  }
+
+  public openCharacterSelect(): void {
+    this.audio.unlock();
+    this.previewYaw = 0.28;
+    this.previewAutoRotate = true;
+    this.transitionToPhase('character_select');
+  }
+
+  public setPlayerWarrior(warriorId: WarriorId): void {
+    if (this.profile.selectedCharacter === warriorId && this.playerRig.warriorId === warriorId) {
+      return;
+    }
+    this.profile = {
+      ...this.profile,
+      selectedCharacter: warriorId,
+    };
+    savePlayerProfile(this.profile);
+    this.rebuildFighterRigs(warriorId);
+    this.onProfileUpdate(this.getProfileSnapshot());
+    this.pushHud(true);
+  }
+
+  private rebuildFighterRigs(playerWarrior: WarriorId): void {
+    const nextAi = pickAiOpponentWarrior(playerWarrior);
+    this.aiWarriorId = nextAi;
+
+    // Dispose previous rigs cleanly to prevent any GPU memory leak
+    this.arena.scene.remove(this.playerRig.root);
+    this.playerRig.dispose();
+    this.arena.scene.remove(this.aiRig.root);
+    this.aiRig.dispose();
+
+    this.playerRig = new NinjaCharacter('player', playerWarrior, this.arena.textures);
+    this.aiRig = new NinjaCharacter('ai', nextAi, this.arena.textures);
+    this.arena.scene.add(this.playerRig.root);
+    this.arena.scene.add(this.aiRig.root);
+
+    this.syncSceneActorsForPhase();
+  }
+
+  public rotateCharacterPreview(deltaYaw: number): void {
+    this.previewAutoRotate = false;
+    this.previewYaw += deltaYaw;
+  }
+
+  public togglePreviewAutoRotate(): void {
+    this.previewAutoRotate = !this.previewAutoRotate;
+  }
+
+  public resetCharacterPreview(): void {
+    this.previewYaw = 0.28;
+    this.previewAutoRotate = true;
+  }
+
+  public openTrainingArena(): void {
+    this.audio.unlock();
+    this.playerState = createInitialFighterState('player');
+    this.playerState.x = TRAINING_PLAYER_START_X;
+    this.playerState.facing = 1;
+    this.trainingDummy.reset();
+    this.trainingFeedback = null;
+    this.trainingFeedbackTimer = 0;
+    this.trainingTestedMoves.clear();
+    this.lastTrainingBlockActive = false;
+    this.lastTrainingMoveDir = 0;
+    this.controller.resetBuffers();
+    this.recognizer.resetActionLocks();
+    this.vfx.clear();
+    this.bannerText = '';
+    this.bannerSubtext = '';
+    this.transitionToPhase('training');
+  }
+
+  public resetTrainingPosition(): void {
+    this.playerState = createInitialFighterState('player');
+    this.playerState.x = TRAINING_PLAYER_START_X;
+    this.playerState.facing = 1;
+    this.trainingDummy.reset();
+    this.controller.resetBuffers();
+    this.recognizer.resetActionLocks();
+    this.setTrainingFeedback('POSITION RESET', 'Warrior centered facing training dummy', 'sky');
+    this.pushHud(true);
+  }
+
+  public startFightFromTraining(): void {
+    // Guard: in webcam mode, require camera & MediaPipe models to be initialized before starting fight
+    if (this.controlMode === 'webcam' && (!this.webcam.isReady() || !this.poseDetector.isReady())) {
+      this.setTrainingFeedback(
+        'CAMERA NOT READY',
+        'Enable webcam tracking or switch to Keyboard Controls',
+        'amber'
+      );
+      this.pushHud(true);
+      return;
+    }
+    this.startMatch(this.controlMode);
+  }
+
+  private transitionToPhase(nextPhase: GamePhase): void {
+    this.phase = nextPhase;
+
+    // Enable keyboard combat controls ONLY in Training or active Match phases
+    const gameplayKeysActive =
+      nextPhase === 'training' ||
+      nextPhase === 'round_intro' ||
+      nextPhase === 'fighting' ||
+      nextPhase === 'paused';
+    this.controller.setKeyboardGameplayEnabled(gameplayKeysActive);
+
+    if (nextPhase === 'menu') {
+      this.playerState = createInitialFighterState('player');
+      this.aiState = createInitialFighterState('ai');
+      this.bannerText = '';
+      this.bannerSubtext = '';
+      this.lastCallout = null;
+      this.matchWinner = null;
+      this.vfx.clear();
+    } else if (nextPhase === 'character_select') {
+      this.playerState = createInitialFighterState('player');
+      this.playerState.x = 0;
+      this.playerState.facing = 1;
+      this.vfx.clear();
+    }
+
+    this.syncSceneActorsForPhase();
+    this.pushHud(true);
+    this.pushCameraUi();
+  }
+
+  private syncSceneActorsForPhase(): void {
+    const showDummy = this.phase === 'training';
+    const showAi =
+      this.phase === 'menu' ||
+      this.phase === 'identity' ||
+      this.phase === 'control_select' ||
+      this.phase === 'round_intro' ||
+      this.phase === 'fighting' ||
+      this.phase === 'paused' ||
+      this.phase === 'round_end' ||
+      this.phase === 'match_end';
+
+    this.trainingDummy.root.visible = showDummy;
+    this.aiRig.root.visible = showAi;
+    this.playerRig.root.visible = true;
+  }
+
   public setDifficulty(diff: Difficulty): void {
     this.difficulty = diff;
     try {
@@ -377,28 +647,12 @@ export class GameEngine {
     this.pushHud(true);
   }
 
-  public openCameraSetup(): void {
-    this.audio.unlock();
-    this.phase = 'camera_setup';
-    this.pushHud(true);
-    this.pushCameraUi();
-  }
-
   public returnToMenu(): void {
     this.poseDetector.cancelPending();
     this.webcam.stop();
     this.controller.clearMotion();
     this.controller.resetBuffers();
-    this.vfx.clear();
-    this.phase = 'menu';
-    this.playerState = createInitialFighterState('player');
-    this.aiState = createInitialFighterState('ai');
-    this.bannerText = '';
-    this.bannerSubtext = '';
-    this.lastCallout = null;
-    this.matchWinner = null;
-    this.pushHud(true);
-    this.pushCameraUi();
+    this.transitionToPhase('menu');
   }
 
   public attachPreviewCanvas(canvas: HTMLCanvasElement | null): void {
@@ -426,6 +680,13 @@ export class GameEngine {
 
   public recalibratePose(): void {
     this.recognizer.recalibrate();
+    if (this.phase === 'training') {
+      this.setTrainingFeedback(
+        'STANCE RECALIBRATED',
+        'Hold neutral standing posture for a moment',
+        'sky'
+      );
+    }
     this.pushCameraUi();
     this.pushHud(true);
   }
@@ -475,23 +736,40 @@ export class GameEngine {
     this.lastCallout = null;
 
     this.phase = 'round_intro';
-    this.phaseTimer = 1.65;
+    this.controller.setKeyboardGameplayEnabled(true);
+    this.syncSceneActorsForPhase();
+    this.phaseTimer = this.roundNumber === 1 ? 2.35 : 1.75;
     this.bannerText = `Round ${this.roundNumber}`;
     this.bannerSubtext = 'Prepare Your Stance';
     this.audio.playTaikoGong(false);
     this.pushHud(true);
   }
 
+  private setTrainingFeedback(
+    text: string,
+    subtext: string,
+    tone: TrainingFeedback['tone']
+  ): void {
+    this.trainingFeedback = {
+      id: this.trainingFeedbackId++,
+      text,
+      subtext,
+      tone,
+    };
+    this.trainingFeedbackTimer = 1.35;
+  }
+
   /**
-   * Decoupled video-frame callback: fires only when a fresh camera frame arrives,
-   * schedules adaptive inference outside Three.js rAF, and updates the preview overlay.
+   * Decoupled video-frame callback: fires on fresh camera frames, schedules adaptive
+   * MediaPipe inference outside Three.js rAF, and updates the preview overlay canvas.
    */
-  private handleIncomingWebcamFrame(mediaTime: number): void {
+  private handleIncomingWebcamFrame(frameToken: number): void {
     if (this.disposed) return;
 
     const webcamShouldRun =
       this.webcam.isReady() &&
-      (this.phase === 'camera_setup' ||
+      (this.phase === 'control_select' ||
+        this.phase === 'training' ||
         (this.controlMode === 'webcam' &&
           (this.phase === 'fighting' ||
             this.phase === 'round_intro' ||
@@ -503,17 +781,21 @@ export class GameEngine {
     const video = this.webcam.getVideoElement();
 
     if (this.phase !== 'paused') {
-      this.poseDetector.scheduleInferenceForFrame(video, mediaTime, (frame: VisionDetectionFrame) => {
-        if (this.disposed) return;
-        const cmd = this.recognizer.process(frame);
-        this.activeGesture = cmd.activeGesture;
-        if (this.phase === 'fighting') {
-          this.controller.pushMotionCommand(cmd);
+      this.poseDetector.scheduleInferenceForFrame(
+        video,
+        frameToken,
+        (frame: VisionDetectionFrame) => {
+          if (this.disposed) return;
+          const cmd = this.recognizer.process(frame);
+          this.activeGesture = cmd.activeGesture;
+          if (this.phase === 'fighting' || this.phase === 'training') {
+            this.controller.pushMotionCommand(cmd);
+          }
+          if (this.phase === 'control_select' || this.phase === 'training') {
+            this.pushCameraUi();
+          }
         }
-        if (this.phase === 'camera_setup') {
-          this.pushCameraUi();
-        }
-      });
+      );
     }
 
     if (this.previewCanvas) {
@@ -609,7 +891,6 @@ export class GameEngine {
 
     const nowMs = performance.now();
 
-    // Optional 30 FPS cap mode for weaker laptops / battery saving
     if (!this.isSoftwareGl && this.settings.graphics.framePacing === 'cap30') {
       if (nowMs - this.lastRenderMs < 31.5) {
         this.frameId = requestAnimationFrame(this.tick);
@@ -625,6 +906,7 @@ export class GameEngine {
       this.elapsed += rawDt;
       this.updateSimulation(rawDt);
       this.arena.update(rawDt, this.elapsed);
+      this.trainingDummy.update(rawDt);
       this.vfx.update(rawDt);
     }
 
@@ -655,6 +937,182 @@ export class GameEngine {
     }
   };
 
+  private updateTrainingSimulation(dt: number): void {
+    const p = this.playerState;
+    const tuning = WARRIORS_BY_ID[this.profile.selectedCharacter].combatTuning;
+
+    if (this.trainingFeedbackTimer > 0) {
+      this.trainingFeedbackTimer = Math.max(0, this.trainingFeedbackTimer - dt);
+      if (this.trainingFeedbackTimer === 0) {
+        this.trainingFeedback = null;
+      }
+    }
+
+    // Decrement cooldowns cleanly
+    p.dodgeCooldown = Math.max(0, p.dodgeCooldown - dt);
+    p.attackCooldowns.left_strike = Math.max(0, p.attackCooldowns.left_strike - dt);
+    p.attackCooldowns.right_strike = Math.max(0, p.attackCooldowns.right_strike - dt);
+    p.attackCooldowns.kick = Math.max(0, p.attackCooldowns.kick - dt);
+    p.attackCooldowns.finisher = Math.max(0, p.attackCooldowns.finisher - dt);
+
+    const webcamActive = this.controlMode === 'webcam' && this.webcam.isReady();
+    const intent = this.controller.consumeIntent(dt, webcamActive);
+    this.activeGesture = intent.activeGesture;
+
+    const isBusy =
+      p.action === 'left_strike' ||
+      p.action === 'right_strike' ||
+      p.action === 'kick' ||
+      p.action === 'finisher' ||
+      p.action === 'dodge';
+
+    if (isBusy) {
+      p.actionTime += dt;
+      if (p.action === 'dodge') {
+        p.x += p.vx * dt;
+        p.vx *= Math.exp(-5.5 * dt);
+      } else {
+        if (p.actionTime < p.actionDuration * 0.42) {
+          p.x += p.facing * 1.35 * dt;
+        }
+        // Check hit against stationary Training Dummy during active attack window
+        const spec = ATTACK_SPECS[p.action as AttackSpec['id']];
+        if (
+          spec &&
+          !p.hasHitThisSwing &&
+          p.actionTime >= spec.windup &&
+          p.actionTime <= spec.windup + spec.active
+        ) {
+          const dist = Math.abs(this.trainingDummy.x - p.x);
+          if (dist <= spec.range + 0.35) {
+            p.hasHitThisSwing = true;
+            const hitFromLeft = p.x <= this.trainingDummy.x;
+            this.trainingDummy.triggerHit(
+              p.action === 'right_strike' || p.action === 'kick' ? 1.15 : 0.85,
+              hitFromLeft
+            );
+            this.audio.playHit(p.action === 'right_strike');
+            this.vfx.spawnBurst(
+              this.trainingDummy.x - (hitFromLeft ? 0.25 : -0.25),
+              p.action === 'kick' ? 1.0 : 1.25,
+              0.15,
+              spec.slashColor,
+              16,
+              4.2,
+              true
+            );
+            const scaledShake = spec.shake * 0.55 * this.settings.graphics.cameraShakeIntensity;
+            this.shakeIntensity = Math.min(0.45, Math.max(this.shakeIntensity, scaledShake));
+          }
+        }
+      }
+
+      if (p.actionTime >= p.actionDuration) {
+        p.action = 'idle';
+        p.actionTime = 0;
+        p.actionDuration = 0;
+        p.vx = 0;
+      }
+    } else {
+      // Free to execute training gestures immediately with zero health/round penalties
+      if (intent.dodge && p.dodgeCooldown <= 0) {
+        p.action = 'dodge';
+        p.actionTime = 0;
+        p.actionDuration = 0.44;
+        p.dodgeCooldown = 0.65;
+        p.blockActive = false;
+        const evadeDir = intent.moveAxis !== 0 ? Math.sign(intent.moveAxis) : -p.facing;
+        p.vx = evadeDir * 4.1;
+        this.controller.acknowledgeAction('dodge');
+        this.audio.playDodge();
+        this.vfx.spawnBurst(p.x, 0.55, 0, 0x93c5fd, 10, 2.4, false);
+        this.trainingTestedMoves.add('dodge');
+        this.setTrainingFeedback('DODGE DETECTED', 'Crouch evade with invulnerability', 'sky');
+        this.pushHud(true);
+      } else if (intent.leftStrike && p.attackCooldowns.left_strike <= 0) {
+        this.triggerTrainingAttack('left_strike', 'LEFT PUNCH DETECTED', 'Quick left shinobi strike', 'sky');
+        this.trainingTestedMoves.add('left_strike');
+      } else if (intent.rightStrike && p.attackCooldowns.right_strike <= 0) {
+        this.triggerTrainingAttack(
+          'right_strike',
+          'RIGHT PUNCH DETECTED',
+          'Heavy katana slash unleashed',
+          'crimson'
+        );
+        this.trainingTestedMoves.add('right_strike');
+      } else if (intent.kick && p.attackCooldowns.kick <= 0) {
+        this.triggerTrainingAttack('kick', 'KICK DETECTED', 'High crescent knockback kick', 'amber');
+        this.trainingTestedMoves.add('kick');
+      } else if (intent.blockHeld) {
+        p.action = 'block';
+        p.blockActive = true;
+        p.vx = 0;
+        if (!this.lastTrainingBlockActive) {
+          this.trainingTestedMoves.add('block');
+          this.setTrainingFeedback('BLOCK DETECTED', 'Defensive guard absorbs 80% damage', 'amber');
+          this.pushHud(true);
+        }
+        this.lastTrainingBlockActive = true;
+      } else {
+        p.blockActive = false;
+        this.lastTrainingBlockActive = false;
+        if (Math.abs(intent.moveAxis) > 0.12) {
+          p.action = 'move';
+          p.vx = intent.moveAxis * 4.35 * tuning.speedMult;
+          p.x += p.vx * dt;
+          const dir = Math.sign(intent.moveAxis);
+          if (dir !== this.lastTrainingMoveDir) {
+            this.trainingTestedMoves.add(dir < 0 ? 'move_left' : 'move_right');
+            this.setTrainingFeedback(
+              dir < 0 ? 'STEP LEFT DETECTED' : 'STEP RIGHT DETECTED',
+              'Footwork & spacing control active',
+              'emerald'
+            );
+            this.pushHud(true);
+          }
+          this.lastTrainingMoveDir = dir;
+        } else {
+          p.action = 'idle';
+          p.vx = 0;
+          this.lastTrainingMoveDir = 0;
+        }
+      }
+    }
+
+    // Keep player separated cleanly from the dummy post and within stone courtyard bounds
+    const dxToDummy = this.trainingDummy.x - p.x;
+    if (Math.abs(dxToDummy) < 1.15) {
+      p.x = this.trainingDummy.x - (dxToDummy >= 0 ? 1.15 : -1.15);
+    }
+    p.x = Math.max(ARENA_MIN_X, Math.min(ARENA_MAX_X, p.x));
+    if (p.action === 'idle' || p.action === 'move' || p.action === 'block') {
+      p.facing = this.trainingDummy.x >= p.x ? 1 : -1;
+    }
+  }
+
+  private triggerTrainingAttack(
+    type: 'left_strike' | 'right_strike' | 'kick',
+    title: string,
+    subtext: string,
+    tone: TrainingFeedback['tone']
+  ): void {
+    const p = this.playerState;
+    const spec = ATTACK_SPECS[type];
+    p.action = type;
+    p.actionTime = 0;
+    p.actionDuration = spec.windup + spec.active + spec.recovery;
+    p.attackCooldowns[type] = spec.cooldown;
+    p.hasHitThisSwing = false;
+    p.blockActive = false;
+    p.vx = 0;
+    p.facing = this.trainingDummy.x >= p.x ? 1 : -1;
+    this.controller.acknowledgeAction(type);
+    this.playerRig.setSlashColor(spec.slashColor);
+    this.audio.playSlash(type === 'right_strike');
+    this.setTrainingFeedback(title, subtext, tone);
+    this.pushHud(true);
+  }
+
   private updateSimulation(dt: number): void {
     if (this.playerHitFlash > 0) {
       this.playerHitFlash = Math.max(0, this.playerHitFlash - dt * 2.5);
@@ -663,10 +1121,24 @@ export class GameEngine {
       this.shakeIntensity = Math.max(0, this.shakeIntensity - dt * 2.1);
     }
 
+    if (this.phase === 'character_select') {
+      if (this.previewAutoRotate) {
+        this.previewYaw += dt * 0.42;
+      }
+      this.playerRig.update(this.playerState, dt, this.elapsed, this.previewYaw);
+      return;
+    }
+
+    if (this.phase === 'training') {
+      this.updateTrainingSimulation(dt);
+      this.playerRig.update(this.playerState, dt, this.elapsed);
+      return;
+    }
+
     if (this.phase === 'round_intro') {
       this.phaseTimer -= dt;
-      if (this.phaseTimer < 0.55) {
-        this.bannerText = 'FIGHT';
+      if (this.phaseTimer < 0.62) {
+        this.bannerText = 'FIGHT!';
         this.bannerSubtext = '';
       }
       if (this.phaseTimer <= 0) {
@@ -680,11 +1152,15 @@ export class GameEngine {
         this.hitstopTimer = Math.max(0, this.hitstopTimer - dt);
       } else {
         this.roundTimer = Math.max(0, this.roundTimer - dt);
+        this.stats.matchDurationSec += dt;
 
         const webcamActive = this.controlMode === 'webcam' && this.webcam.isReady();
         const playerIntent = this.controller.consumeIntent(dt, webcamActive);
         this.activeGesture = playerIntent.activeGesture;
         const aiIntent = this.aiBrain.update(this.aiState, this.playerState, this.difficulty, dt);
+
+        const playerTuning = WARRIORS_BY_ID[this.profile.selectedCharacter].combatTuning;
+        const aiTuning = WARRIORS_BY_ID[this.aiWarriorId].combatTuning;
 
         const frameRes = this.combat.step(
           this.playerState,
@@ -695,7 +1171,9 @@ export class GameEngine {
           this.stats,
           this.audio,
           this.vfx,
-          dt
+          dt,
+          playerTuning,
+          aiTuning
         );
 
         if (frameRes.playerConsumedAction) {
@@ -734,9 +1212,12 @@ export class GameEngine {
       if (this.phaseTimer <= 0) {
         if (this.playerRoundsWon >= ROUNDS_TO_WIN || this.aiRoundsWon >= ROUNDS_TO_WIN) {
           this.matchWinner = this.playerRoundsWon >= ROUNDS_TO_WIN ? 'player' : 'ai';
+          this.victoryMessageIndex = Math.floor(Math.random() * VICTORY_HEADLINES.length);
+          this.victorySparkCooldown = 0;
           this.saveRecord(this.matchWinner === 'player');
           this.audio.playMatchResult(this.matchWinner === 'player');
           this.phase = 'match_end';
+          this.controller.setKeyboardGameplayEnabled(false);
           this.bannerText = '';
           this.bannerSubtext = '';
           this.pushHud(true);
@@ -748,6 +1229,17 @@ export class GameEngine {
     } else if (this.phase === 'match_end') {
       this.playerState.actionTime += dt * 0.5;
       this.aiState.actionTime += dt * 0.5;
+
+      // Subtle celebratory sakura / golden ember bursts on player victory
+      if (this.matchWinner === 'player' && this.settings.graphics.ambientEffects) {
+        this.victorySparkCooldown -= dt;
+        if (this.victorySparkCooldown <= 0) {
+          this.victorySparkCooldown = 0.65;
+          const px = this.playerState.x + (Math.random() - 0.5) * 1.4;
+          const color = Math.random() > 0.45 ? 0xfbbf24 : 0xf9a8d4;
+          this.vfx.spawnBurst(px, 1.55 + Math.random() * 0.8, 0.2, color, 10, 2.2, false);
+        }
+      }
     }
 
     const animDt = this.hitstopTimer > 0 ? dt * 0.08 : dt;
@@ -773,6 +1265,8 @@ export class GameEngine {
     }
 
     const isTimeOver = this.roundTimer <= 0;
+    const playerLabel = this.profile.gamingName || WARRIORS_BY_ID[this.profile.selectedCharacter].name;
+    const aiLabel = WARRIORS_BY_ID[this.aiWarriorId].name;
 
     if (winner === 'player') {
       this.playerRoundsWon++;
@@ -785,7 +1279,7 @@ export class GameEngine {
         this.aiState.actionDuration = 1.5;
       }
       this.bannerText = isTimeOver ? 'TIME OVER' : 'K.O.';
-      this.bannerSubtext = 'Shadow Shinobi Wins Round';
+      this.bannerSubtext = `${playerLabel} Wins Round`;
     } else if (winner === 'ai') {
       this.aiRoundsWon++;
       this.aiState.action = 'victory';
@@ -797,7 +1291,7 @@ export class GameEngine {
         this.playerState.actionDuration = 1.5;
       }
       this.bannerText = isTimeOver ? 'TIME OVER' : 'DEFEATED';
-      this.bannerSubtext = 'Crimson Ronin Wins Round';
+      this.bannerSubtext = `${aiLabel} Wins Round`;
     } else {
       this.bannerText = 'DRAW';
       this.bannerSubtext = 'Even Clash — Resetting Round';
@@ -810,20 +1304,36 @@ export class GameEngine {
   }
 
   private updateCamera(dt: number): void {
-    if (this.phase === 'menu' || this.phase === 'camera_setup') {
+    if (
+      this.phase === 'menu' ||
+      this.phase === 'identity' ||
+      this.phase === 'control_select'
+    ) {
       const orbit = Math.sin(this.elapsed * 0.22) * 2.15;
       _camTargetPos.set(orbit, 2.95 + Math.sin(this.elapsed * 0.34) * 0.14, 9.6);
       _camTargetLook.set(0, 1.55, -1.3);
+    } else if (this.phase === 'character_select') {
+      // Heroic close showcase framing with warrior centered slightly above bottom dock
+      _camTargetPos.set(0, 1.72, 4.35);
+      _camTargetLook.set(0, 1.05, 0);
+    } else if (this.phase === 'training') {
+      const midX = (this.playerState.x + this.trainingDummy.x) * 0.5;
+      const spacing = Math.abs(this.trainingDummy.x - this.playerState.x);
+      const aspectComp =
+        this.camera.aspect < 1.45 ? (1.45 / Math.max(0.85, this.camera.aspect)) * 1.15 : 1.0;
+      const dynamicZ = THREE.MathUtils.clamp((6.4 + spacing * 0.52) * aspectComp, 7.0, 10.6);
+      _camTargetPos.set(midX * 0.72, 2.38, dynamicZ);
+      _camTargetLook.set(midX * 0.82, 1.25, -0.2);
     } else if (this.phase === 'match_end') {
       const winnerX = this.matchWinner === 'ai' ? this.aiState.x : this.playerState.x;
-      const angle = this.elapsed * 0.35;
-      _camTargetPos.set(winnerX + Math.sin(angle) * 4.5, 2.25, 5.4 + Math.cos(angle) * 1.1);
-      _camTargetLook.set(winnerX, 1.35, 0);
+      const angle = this.elapsed * 0.38;
+      _camTargetPos.set(winnerX + Math.sin(angle) * 4.2, 2.15, 5.1 + Math.cos(angle) * 1.1);
+      _camTargetLook.set(winnerX, 1.32, 0);
     } else {
-      // Aspect-aware 3/4 side-view duel framing ensuring both fighters stay comfortably inside view
       const midX = (this.playerState.x + this.aiState.x) * 0.5;
       const spacing = Math.abs(this.aiState.x - this.playerState.x);
-      const aspectComp = this.camera.aspect < 1.45 ? (1.45 / Math.max(0.85, this.camera.aspect)) * 1.2 : 1.0;
+      const aspectComp =
+        this.camera.aspect < 1.45 ? (1.45 / Math.max(0.85, this.camera.aspect)) * 1.2 : 1.0;
       const dynamicZ = THREE.MathUtils.clamp((6.9 + spacing * 0.58) * aspectComp, 7.5, 11.8);
       const dynamicY = THREE.MathUtils.clamp(2.45 + spacing * 0.08, 2.45, 3.15);
 
@@ -831,7 +1341,7 @@ export class GameEngine {
       _camTargetLook.set(midX * 0.88, 1.35, -0.35);
     }
 
-    const damp = this.phase === 'menu' ? 3.5 : 6.8;
+    const damp = this.phase === 'menu' ? 3.5 : 6.4;
     this.camera.position.x = THREE.MathUtils.damp(this.camera.position.x, _camTargetPos.x, damp, dt);
     this.camera.position.y = THREE.MathUtils.damp(this.camera.position.y, _camTargetPos.y, damp, dt);
     this.camera.position.z = THREE.MathUtils.damp(this.camera.position.z, _camTargetPos.z, damp, dt);
@@ -860,7 +1370,7 @@ export class GameEngine {
     } else if (camStatus === 'reconnecting') {
       trackingStatus = 'Reconnecting';
     } else if (camStatus === 'active' && this.poseDetector.isReady()) {
-      trackingStatus = poseMetrics.trackingConfidence >= 0.45 ? 'Tracking' : 'Low Visibility';
+      trackingStatus = poseMetrics.trackingConfidence >= 0.4 ? 'Tracking' : 'Low Visibility';
     }
 
     return {
@@ -901,6 +1411,9 @@ export class GameEngine {
       phase: this.phase,
       difficulty: this.difficulty,
       controlMode: this.controlMode,
+      playerName: this.profile.gamingName || 'Warrior',
+      playerWarriorId: this.profile.selectedCharacter,
+      aiWarriorId: this.aiWarriorId,
       roundNumber: this.roundNumber,
       roundTimer: this.roundTimer,
       playerHp: this.playerState.hp,
@@ -915,7 +1428,12 @@ export class GameEngine {
       bannerText: this.bannerText,
       bannerSubtext: this.bannerSubtext,
       matchWinner: this.matchWinner,
+      victoryMessageIndex: this.victoryMessageIndex,
       lastCallout: this.lastCallout,
+      trainingFeedback: this.trainingFeedback,
+      trainingTestedMoves: Array.from(this.trainingTestedMoves),
+      activeTrainingKeys:
+        this.phase === 'training' ? this.controller.getActiveTrainingKeys() : [],
       playerHitFlash: this.playerHitFlash,
       stats: { ...this.stats },
       cameraActive: this.webcam.isReady() && this.poseDetector.isReady(),
@@ -943,6 +1461,7 @@ export class GameEngine {
     this.vfx.dispose();
     this.playerRig.dispose();
     this.aiRig.dispose();
+    this.trainingDummy.dispose();
     this.arena.dispose();
     this.bloomPass?.dispose();
     this.composer?.dispose();

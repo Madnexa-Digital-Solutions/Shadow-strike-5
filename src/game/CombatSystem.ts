@@ -16,6 +16,13 @@ import {
 } from './types';
 
 import { ConsumedActionType } from './CharacterController';
+import { WarriorCombatTuning } from './characters';
+
+const DEFAULT_TUNING: WarriorCombatTuning = {
+  damageMult: 1.0,
+  speedMult: 1.0,
+  defenseMult: 1.0,
+};
 
 export interface CombatFrameResult {
   hitstopTriggered: number;
@@ -60,6 +67,7 @@ export function createInitialStats(): MatchStats {
     dodgesPerformed: 0,
     maxCombo: 0,
     damageDealt: 0,
+    matchDurationSec: 0,
   };
 }
 
@@ -75,7 +83,9 @@ export class CombatSystem {
     stats: MatchStats,
     audio: AudioManager,
     vfx: CombatVFX,
-    dt: number
+    dt: number,
+    playerTuning: WarriorCombatTuning = DEFAULT_TUNING,
+    aiTuning: WarriorCombatTuning = DEFAULT_TUNING
   ): CombatFrameResult {
     const result: CombatFrameResult = {
       hitstopTriggered: 0,
@@ -86,15 +96,15 @@ export class CombatSystem {
       slashColors: {},
     };
 
-    const aiSpeed = DIFFICULTY_PROFILES[difficulty].moveSpeed;
-    const playerSpeed = 4.35;
+    const aiSpeed = DIFFICULTY_PROFILES[difficulty].moveSpeed * aiTuning.speedMult;
+    const playerSpeed = 4.35 * playerTuning.speedMult;
 
     this.updateFighter(player, ai, playerIntent, playerSpeed, dt, audio, vfx, result);
     this.updateFighter(ai, player, aiIntent, aiSpeed, dt, audio, vfx, result);
 
     // Resolve attack hit detection
-    this.resolveAttackHit(player, ai, stats, audio, vfx, result);
-    this.resolveAttackHit(ai, player, stats, audio, vfx, result);
+    this.resolveAttackHit(player, ai, stats, audio, vfx, result, playerTuning, aiTuning);
+    this.resolveAttackHit(ai, player, stats, audio, vfx, result, aiTuning, playerTuning);
 
     // Keep fighters cleanly separated & within stone arena bounds
     const dist = ai.x - player.x;
@@ -271,7 +281,9 @@ export class CombatSystem {
     stats: MatchStats,
     audio: AudioManager,
     vfx: CombatVFX,
-    result: CombatFrameResult
+    result: CombatFrameResult,
+    attackerTuning: WarriorCombatTuning,
+    defenderTuning: WarriorCombatTuning
   ): void {
     if (
       attacker.action !== 'left_strike' &&
@@ -312,10 +324,12 @@ export class CombatSystem {
     const impactX = (attacker.x + defender.x) * 0.5 + attacker.facing * 0.18;
     const impactY = attacker.action === 'kick' ? 1.05 : 1.32;
 
+    const tuningScale = attackerTuning.damageMult / Math.max(0.75, defenderTuning.defenseMult);
+
     // Defensive block reduces damage by 80% and negates hitstun
     const defenderBlocking = defender.action === 'block' && defender.facing !== attacker.facing;
     if (defenderBlocking) {
-      const chipDamage = Math.max(2, Math.round(spec.damage * 0.2));
+      const chipDamage = Math.max(2, Math.round(spec.damage * 0.2 * tuningScale));
       defender.hp = Math.max(0, defender.hp - chipDamage);
       defender.x += attacker.facing * spec.knockback * 0.45;
       audio.playBlockClang();
@@ -338,7 +352,7 @@ export class CombatSystem {
     // Clean hit!
     const isFinisher = attacker.action === 'finisher';
     const comboBonus = attacker.comboCount > 0 && !isFinisher ? Math.min(4, attacker.comboCount * 2) : 0;
-    const finalDamage = spec.damage + comboBonus;
+    const finalDamage = Math.max(4, Math.round((spec.damage + comboBonus) * tuningScale));
 
     defender.hp = Math.max(0, defender.hp - finalDamage);
     defender.flashTimer = 0.22;

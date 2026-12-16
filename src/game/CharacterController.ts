@@ -1,4 +1,4 @@
-import { GestureLabel, PlayerInputIntent } from './types';
+import { GestureLabel, PlayerInputIntent, TrainingControlKey } from './types';
 
 export interface MotionCommand {
   moveAxis: number;
@@ -16,8 +16,20 @@ export type ConsumedActionType = 'left_strike' | 'right_strike' | 'kick' | 'dodg
 // or hitstun fire cleanly on the first free frame instead of being dropped.
 const INPUT_BUFFER_SECONDS = 0.18;
 
+function isTypingTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  return (
+    tag === 'INPUT' ||
+    tag === 'TEXTAREA' ||
+    tag === 'SELECT' ||
+    target.isContentEditable
+  );
+}
+
 export class CharacterController {
   private keysDown = new Set<string>();
+  private keyboardGameplayEnabled = false;
   private leftBuffer = 0;
   private rightBuffer = 0;
   private kickBuffer = 0;
@@ -44,7 +56,20 @@ export class CharacterController {
     window.addEventListener('blur', this.handleBlur);
   }
 
+  public setKeyboardGameplayEnabled(enabled: boolean): void {
+    this.keyboardGameplayEnabled = enabled;
+    if (!enabled) {
+      this.keysDown.clear();
+      this.resetBuffers();
+    }
+  }
+
   private handleKeyDown = (e: KeyboardEvent): void => {
+    // Never capture gameplay keys while typing in a text input or outside training/combat
+    if (isTypingTarget(e.target) || !this.keyboardGameplayEnabled) {
+      return;
+    }
+
     const code = e.code;
     if (
       code === 'Space' ||
@@ -130,6 +155,37 @@ export class CharacterController {
     this.rightBuffer = 0;
     this.kickBuffer = 0;
     this.dodgeBuffer = 0;
+    this.keyGestureTimer = 0;
+    this.lastKeyGesture = 'Neutral';
+  }
+
+  /**
+   * Returns currently active logical control keys for live Training Arena highlighting.
+   */
+  public getActiveTrainingKeys(): TrainingControlKey[] {
+    const active: TrainingControlKey[] = [];
+    if (this.keysDown.has('KeyA') || this.keysDown.has('ArrowLeft')) active.push('move_left');
+    if (this.keysDown.has('KeyD') || this.keysDown.has('ArrowRight')) active.push('move_right');
+    if (this.keysDown.has('KeyJ') || this.leftBuffer > 0) active.push('left_strike');
+    if (this.keysDown.has('KeyK') || this.rightBuffer > 0) active.push('right_strike');
+    if (this.keysDown.has('KeyL') || this.kickBuffer > 0) active.push('kick');
+    if (
+      this.keysDown.has('Space') ||
+      this.keysDown.has('KeyW') ||
+      this.keysDown.has('ArrowUp')
+    ) {
+      active.push('block');
+    }
+    if (
+      this.keysDown.has('KeyS') ||
+      this.keysDown.has('ShiftLeft') ||
+      this.keysDown.has('ShiftRight') ||
+      this.keysDown.has('ArrowDown') ||
+      this.dodgeBuffer > 0
+    ) {
+      active.push('dodge');
+    }
+    return active;
   }
 
   public consumeIntent(dt: number, webcamEnabled: boolean): PlayerInputIntent {

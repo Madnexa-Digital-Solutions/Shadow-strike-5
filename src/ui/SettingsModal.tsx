@@ -1,4 +1,19 @@
-import { Camera, Keyboard, Monitor, RefreshCw, RotateCcw, Volume2, X } from 'lucide-react';
+import { useState } from 'react';
+import {
+  Camera,
+  Check,
+  Keyboard,
+  Monitor,
+  RefreshCw,
+  RotateCcw,
+  Shuffle,
+  Trash2,
+  User,
+  Volume2,
+  X,
+} from 'lucide-react';
+import { WARRIORS_BY_ID } from '../game/characters';
+import { pickRandomGamingName, PlayerProfile, validateGamingName } from '../game/profile';
 import {
   AllSettings,
   DetectedGpuProfile,
@@ -11,10 +26,13 @@ import { SettingsTab } from '../game/types';
 
 interface SettingsModalProps {
   activeTab: SettingsTab;
+  profile: PlayerProfile;
   settings: AllSettings;
   gpuProfile: DetectedGpuProfile;
   cameraActive: boolean;
   onChangeTab: (tab: SettingsTab) => void;
+  onUpdatePlayerName: (name: string) => boolean;
+  onResetProfile: () => void;
   onUpdateSettings: (next: AllSettings) => void;
   onApplyPreset: (preset: GraphicsPreset) => void;
   onResetDefaults: () => void;
@@ -23,6 +41,7 @@ interface SettingsModalProps {
 }
 
 const TABS: { id: SettingsTab; label: string; icon: typeof Monitor }[] = [
+  { id: 'profile', label: 'Profile', icon: User },
   { id: 'graphics', label: 'Graphics', icon: Monitor },
   { id: 'gameplay', label: 'Gameplay & Camera', icon: Camera },
   { id: 'audio', label: 'Audio', icon: Volume2 },
@@ -56,19 +75,28 @@ const PACING_MODES: { id: FramePacingMode; label: string }[] = [
 
 export function SettingsModal({
   activeTab,
+  profile,
   settings,
   gpuProfile,
   cameraActive,
   onChangeTab,
+  onUpdatePlayerName,
+  onResetProfile,
   onUpdateSettings,
   onApplyPreset,
   onResetDefaults,
   onRecalibrate,
   onClose,
 }: SettingsModalProps) {
+  const [nameDraft, setNameDraft] = useState(profile.gamingName);
+  const [nameSaved, setNameSaved] = useState(false);
+  const [confirmResetProfile, setConfirmResetProfile] = useState(false);
+
   const g = settings.graphics;
   const gp = settings.gameplay;
   const a = settings.audio;
+  const nameValidation = validateGamingName(nameDraft);
+  const selectedWarrior = WARRIORS_BY_ID[profile.selectedCharacter];
 
   const setGraphics = (patch: Partial<AllSettings['graphics']>) => {
     onUpdateSettings({
@@ -89,6 +117,15 @@ export function SettingsModal({
       ...settings,
       audio: { ...a, ...patch },
     });
+  };
+
+  const handleSaveName = () => {
+    if (!nameValidation.valid) return;
+    const ok = onUpdatePlayerName(nameValidation.sanitized);
+    if (ok) {
+      setNameDraft(nameValidation.sanitized);
+      setNameSaved(true);
+    }
   };
 
   return (
@@ -138,6 +175,142 @@ export function SettingsModal({
 
         {/* Tab Body */}
         <div className="flex-1 overflow-y-auto px-6 py-5">
+          {activeTab === 'profile' && (
+            <div className="space-y-5">
+              {/* Edit Player Name */}
+              <div className="rounded-lg border border-white/10 bg-[#070b17] p-4">
+                <div className="flex items-center justify-between text-sm">
+                  <label htmlFor="settings-player-name" className="font-semibold text-slate-100">
+                    Edit Player Name
+                  </label>
+                  <span className="font-mono-tabular text-xs text-slate-400">
+                    {Array.from(nameDraft.trim()).length} / 16
+                  </span>
+                </div>
+                <p className="mt-1 text-xs text-slate-400">
+                  Displayed on your profile, pre-fight matchup intro, combat HUD, and victory screen.
+                </p>
+
+                <div className="mt-3 flex flex-wrap gap-2">
+                  <input
+                    id="settings-player-name"
+                    type="text"
+                    value={nameDraft}
+                    maxLength={24}
+                    autoComplete="off"
+                    spellCheck={false}
+                    placeholder="Enter warrior name"
+                    onChange={(e) => {
+                      setNameDraft(e.target.value);
+                      setNameSaved(false);
+                    }}
+                    className="h-10 min-w-[200px] flex-1 rounded-lg border border-white/15 bg-[#060914] px-3.5 text-sm text-slate-50 placeholder-slate-500 outline-none focus:border-amber-400/60"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setNameDraft(pickRandomGamingName(nameDraft));
+                      setNameSaved(false);
+                    }}
+                    className="flex h-10 items-center gap-1.5 rounded-lg border border-white/15 bg-[#121a30] px-3 text-xs font-medium text-slate-200 transition-colors hover:border-amber-400/45 hover:text-white whitespace-nowrap cursor-pointer"
+                  >
+                    <Shuffle className="h-3.5 w-3.5 text-amber-400" />
+                    Random
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!nameValidation.valid}
+                    onClick={handleSaveName}
+                    className="flex h-10 items-center gap-1.5 rounded-lg bg-red-600 px-4 text-xs font-semibold text-white transition-colors hover:bg-red-500 disabled:cursor-not-allowed disabled:bg-slate-700 disabled:text-slate-400 whitespace-nowrap cursor-pointer"
+                  >
+                    <Check className="h-3.5 w-3.5" />
+                    Save Name
+                  </button>
+                </div>
+
+                {!nameValidation.valid && nameDraft.length > 0 && (
+                  <p className="mt-2 text-xs text-red-400">{nameValidation.error}</p>
+                )}
+                {nameSaved && (
+                  <p className="mt-2 text-xs text-emerald-300">
+                    Warrior name saved as {profile.gamingName}.
+                  </p>
+                )}
+              </div>
+
+              {/* Saved Warrior & Control Preferences */}
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="rounded-lg border border-white/10 bg-[#070b17] p-4">
+                  <div className="text-[11px] font-medium tracking-wider text-slate-400">
+                    SELECTED WARRIOR
+                  </div>
+                  <div className="font-display mt-1 text-base font-bold tracking-[0.08em] text-slate-100">
+                    {selectedWarrior.name}
+                  </div>
+                  <div className="mt-0.5 text-xs text-amber-300/90">
+                    {selectedWarrior.role} · {selectedWarrior.styleSummary}
+                  </div>
+                </div>
+                <div className="rounded-lg border border-white/10 bg-[#070b17] p-4">
+                  <div className="text-[11px] font-medium tracking-wider text-slate-400">
+                    PREFERRED CONTROL METHOD
+                  </div>
+                  <div className="mt-1 text-base font-semibold text-slate-100">
+                    {profile.preferredControlMode === 'webcam'
+                      ? 'Webcam Motion Tracking'
+                      : profile.preferredControlMode === 'keyboard'
+                        ? 'Classic Keyboard Combat'
+                        : 'Not Selected Yet'}
+                  </div>
+                  <div className="mt-0.5 text-xs text-slate-400">
+                    You can switch control modes anytime before a match.
+                  </div>
+                </div>
+              </div>
+
+              {/* Reset Profile with Inline Confirmation */}
+              <div className="flex flex-wrap items-center justify-between gap-3 border-t border-white/8 pt-4">
+                <div>
+                  <div className="text-sm font-medium text-slate-100">Reset Player Profile</div>
+                  <div className="text-xs text-slate-400">
+                    Clears your saved gaming name, selected warrior, control preference, and win record.
+                  </div>
+                </div>
+                {!confirmResetProfile ? (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmResetProfile(true)}
+                    className="flex h-9 items-center gap-1.5 rounded-lg border border-red-500/35 bg-red-950/30 px-3.5 text-xs font-semibold text-red-200 transition-colors hover:bg-red-950/55 whitespace-nowrap cursor-pointer"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    Reset Profile
+                  </button>
+                ) : (
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setConfirmResetProfile(false)}
+                      className="h-9 rounded-lg border border-white/15 bg-[#121a30] px-3 text-xs font-medium text-slate-300 hover:text-white cursor-pointer"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setConfirmResetProfile(false);
+                        onResetProfile();
+                        onClose();
+                      }}
+                      className="h-9 rounded-lg bg-red-600 px-3.5 text-xs font-semibold text-white hover:bg-red-500 cursor-pointer"
+                    >
+                      Confirm Reset
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
           {activeTab === 'graphics' && (
             <div className="space-y-5">
               {/* Detected hardware summary */}
@@ -254,7 +427,7 @@ export function SettingsModal({
                 </div>
               </div>
 
-              {/* Toggles Row: Ambient Effects, Bloom, Anti-Aliasing */}
+              {/* Toggles Row */}
               <div className="grid grid-cols-1 gap-3 border-t border-white/8 pt-4 sm:grid-cols-3">
                 <ToggleRow
                   label="Ambient Effects"
@@ -618,7 +791,7 @@ export function SettingsModal({
             className="flex h-9 items-center gap-2 rounded-lg border border-white/15 bg-[#121a30] px-3.5 text-xs font-medium text-slate-300 transition-colors hover:border-white/30 hover:text-white cursor-pointer"
           >
             <RotateCcw className="h-3.5 w-3.5" />
-            Reset Defaults
+            Reset Settings
           </button>
           <button
             type="button"
